@@ -60,9 +60,10 @@ def pull_T_data(filename):
         angles_deg.append(angle_final)
         data.append(np.mean(line[1:-2])) # last 2 rows are time + intended angle
         std_dev.append(np.std(line[1:-2])) # last 2 rows are time + intended angle
+        acquisition_count = len(line[1:-2]) # last 2 rows are time + intended angle
         
     angles_rad = list(map(lambda x: x*np.pi/180,angles_deg))
-    return angles_deg, angles_rad, data, std_dev
+    return angles_deg, angles_rad, data, std_dev, acquisition_count
 
 def E2(theta,phi):
     #In radians angle theta of polarizer to x-axis and radians phi of quarter wave to x-axis 
@@ -109,7 +110,7 @@ class pol_analysis:
 
     def grab_data(self,folderpath,file_path):
         self.folderpath = folderpath
-        self.angles_deg,self.angles_rad,data,self.std_dev = pull_T_data(file_path)
+        self.angles_deg,self.angles_rad,data,self.std_dev, self.acquisition_count = pull_T_data(file_path)
         self.data =list(map(lambda x: x-self.background,data))
         self.fit_rng_ind = [0,len(self.angles_deg)]
         self.fit_angles_deg = self.angles_deg[self.fit_rng_ind[0]:self.fit_rng_ind[1]]
@@ -136,6 +137,7 @@ class pol_analysis:
         self.fit_angles_deg = self.angles_deg[self.fit_rng_ind[0]:self.fit_rng_ind[1]]
         self.fit_angles_rad = self.angles_rad[self.fit_rng_ind[0]:self.fit_rng_ind[1]]
         self.fit_data = self.data[self.fit_rng_ind[0]:self.fit_rng_ind[1]]
+        self.fit_stddev = self.std_dev[self.fit_rng_ind[0]:self.fit_rng_ind[1]]
 
         plt.plot(self.angles_deg,self.data,'--',marker='o')
         plt.xlim(min(self.angles_deg),max(self.angles_deg))
@@ -208,16 +210,15 @@ class pol_analysis:
         self.phi_est = phi_est
         self.scale_est = scale_est
 
-    def ellip_uncertainty_ver3(self):
+    def ellip_uncertainty_ver4(self):
         # Traditional error propgation using resolution + covariance (?)
         
         phi = self.param[0]
-        delta_phi = 2*np.pi/180 # \pm 2 degrees resolution?
 
         # handling discontinuity at phi = 0
-        if not (np.isfinite(self.param_cov[0,0])) or np.sqrt(self.param_cov[0,0]) > delta_phi:
-            sigma_phi = 0
-            print("Warning: fit uncertainty too high to use. Only using resolution of measurement.")
+        if not (np.isfinite(self.param_cov[0,0])) or np.sqrt(self.param_cov[0,0]) > 10:
+            sigma_phi = np.nan
+            print("Warning: fit uncertainty too high to use.")
         else:        
             sigma_phi = np.sqrt(self.param_cov[0,0]) # covariance of fitting phi (independent? quadrature?)
 
@@ -229,23 +230,32 @@ class pol_analysis:
             deriv = 1.0
         else:
             deriv = (2 * np.abs(np.sin(2 * phi)) / (np.sqrt(1 - c) * (1 + c)**1.5))
-        ellip_unc = np.sqrt((deriv * delta_phi)**2 + (deriv *sigma_phi)**2)
-        phi_unc = (np.sqrt((delta_phi)**2 + (sigma_phi)**2)) * 180 / np.pi
+
+        ellip_unc = deriv *sigma_phi
+        phi_unc = sigma_phi * 180 / np.pi
 
         return ellip, ellip_unc, phi_unc
 
     def fit_phi(self):
+        # explicitly include uncertainty of datapoints into fitting calculation 
+        self.voltage_unc = np.array(self.fit_stddev) / np.sqrt(self.acquisition_count)
+        
         bound = ([self.phi_est-5*np.pi/180, -np.pi/2 , self.scale_est*0.8],[self.phi_est+5*np.pi/180, np.pi/2, self.scale_est*1.2])
-        self.param, self.param_cov = curve_fit(E2_fit,self.fit_angles_rad,self.fit_data,[self.phi_est , 0 , self.scale_est],bounds=bound)
+        self.param, self.param_cov = curve_fit(
+            E2_fit,
+            self.fit_angles_rad,
+            self.fit_data,
+            [self.phi_est , 0 , self.scale_est],
+            bounds=bound,
+            sigma=self.voltage_unc,
+            absolute_sigma = True
+        )
         np.savetxt(self.folderpath+'\\fit_param.csv',self.param)
+
         continuous_angles = np.linspace(self.fit_angles_rad[0],self.fit_angles_rad[-1],1000)
         fit = list(map(lambda x:E2_fit(x,*self.param),continuous_angles.tolist()))
-        # ellip = np.sqrt(1-np.tan(self.param[0])**2)
-        # ellip = np.sqrt(
-        #     (1 - np.abs(np.cos(2*self.param[0]))) /
-        #     (1 + np.abs(np.cos(2*self.param[0])))
-        # )
-        ellip, ellip_unc, phi_unc = self.ellip_uncertainty_ver3()
+
+        ellip, ellip_unc, phi_unc = self.ellip_uncertainty_ver4()
         plt.plot(self.fit_angles_deg,self.fit_data,'.')
         plt.plot(continuous_angles*180/np.pi,fit)
         plt.ylim(0,self.scale_est)
